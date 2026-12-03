@@ -18,6 +18,7 @@ from securesystemslib.signer._signer import (
     SIGNER_FOR_URI_SCHEME,
     SecretsHandler,
     Signer,
+    sign_promotion,
 )
 from securesystemslib.signer._sigstore_signer import SigstoreKey, SigstoreSigner
 from securesystemslib.signer._spx_signer import (

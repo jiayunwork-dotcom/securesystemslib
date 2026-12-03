@@ -287,12 +287,13 @@ def digest_fileobject(
     return digest_object
 
 
-def digest_filename(
+def digest_filename(  # noqa: PLR0913 - backward-compatible optional revision kwarg
     filename,
     algorithm=DEFAULT_HASH_ALGORITHM,
     hash_library=DEFAULT_HASH_LIBRARY,
     normalize_line_endings=False,
     storage_backend=None,
+    revision=None,
 ):
     """
     <Purpose>
@@ -316,6 +317,14 @@ def digest_filename(
         An object which implements
         securesystemslib.storage.StorageBackendInterface. When no object is
         passed a FilesystemBackend will be instantiated and used.
+
+      revision:
+        Optional revision to open when the storage backend supports
+        revision-pinned reads (e.g.
+        securesystemslib.storage.ReleaseStore.get(name, revision=...)).
+        When ``None`` (the default) the backend's current/default version is
+        opened, and backends whose ``get()`` does not accept a revision are
+        called exactly as before.
 
     <Exceptions>
       securesystemslib.exceptions.UnsupportedAlgorithmError, if the given
@@ -342,7 +351,14 @@ def digest_filename(
         storage_backend = FilesystemBackend()
 
     # Open 'filename' in read+binary mode.
-    with storage_backend.get(filename) as file_object:
+    # Backends without revision support (the standard StorageBackendInterface
+    # implementations) keep the single-argument get() call.
+    if revision is None:
+        file_context = storage_backend.get(filename)
+    else:
+        file_context = storage_backend.get(filename, revision=revision)
+
+    with file_context as file_object:
         # Create digest_object and update its hash data from file_object.
         # digest_fileobject() raises:
         # securesystemslib.exceptions.UnsupportedAlgorithmError

@@ -6,6 +6,7 @@ import logging
 from abc import ABCMeta, abstractmethod
 from typing import Callable
 
+from securesystemslib._release import promotion_message
 from securesystemslib.signer._key import Key
 from securesystemslib.signer._signature import Signature
 
@@ -77,6 +78,45 @@ class Signer(metaclass=ABCMeta):
         """
         raise NotImplementedError  # pragma: no cover
 
+    def sign_promotion(
+        self,
+        scope: str,
+        name: str,
+        token: str,
+        expected: int,
+        sha256: str,
+    ) -> Signature:
+        """Sign a dedicated ReleaseStore promotion approval.
+
+        The five release fields are canonically encoded (see
+        :func:`securesystemslib._release.promotion_message`) and signed with
+        the regular :meth:`sign` implementation, so this works with every
+        existing and custom ``Signer`` (local PEM keys, KMS, HSM, ...).
+
+        The returned :class:`Signature` is passed to
+        :meth:`securesystemslib.storage.ReleaseStore.promote` together with
+        the same ``name``, ``token`` and ``expected`` values.
+
+        Arguments:
+            scope: Non-empty ASCII release scope identifier.
+            name: Artifact name matching ``[A-Za-z0-9][A-Za-z0-9._-]*``.
+            token: Token returned by ``ReleaseStore.stage`` for the pending
+                review version.
+            expected: Non-negative revision currently in use (the value
+                returned by ``ReleaseStore.revision`` before promotion).
+            sha256: 64-character lowercase hex SHA-256 digest of the exact
+                pending review bytes.
+
+        Raises:
+            ValueError: If any of the five signing parameters is malformed.
+            Other signer-specific errors: Any error raised by :meth:`sign`.
+
+        Returns:
+            A Signature over the canonical promotion statement.
+        """
+        message = promotion_message(scope, name, token, expected, sha256)
+        return self.sign(message)
+
     @classmethod
     @abstractmethod
     def from_priv_key_uri(
@@ -118,3 +158,22 @@ class Signer(metaclass=ABCMeta):
             Public key the signer is based off.
         """
         raise NotImplementedError
+
+
+def sign_promotion(  # noqa: PLR0913 - functional wrapper mirrors the method
+    signer: Signer,
+    scope: str,
+    name: str,
+    token: str,
+    expected: int,
+    sha256: str,
+) -> Signature:
+    """Functional wrapper for :meth:`Signer.sign_promotion`.
+
+    Allows the promotion approval to be created as
+    ``securesystemslib.signer.sign_promotion(signer, scope, name, token,
+    expected, sha256)``; the method form
+    ``signer.sign_promotion(scope, name, token, expected, sha256)`` is the
+    primary API.
+    """
+    return signer.sign_promotion(scope, name, token, expected, sha256)
