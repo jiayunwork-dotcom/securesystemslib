@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Added
+* `securesystemslib.dsse.Disclosure`: signed field declarations with
+  on-demand, independently selectable views. `Disclosure.issue(fields, signer)`
+  signs a salted Merkle commitment of the fields with an existing Signer;
+  `Disclosure.select(names)` derives trimmed views, `to_dict()`/
+  `Disclosure.from_dict()` provide JSON forwarding and reopening, and
+  `view.verify(keys)` authenticates every visible field against the original
+  signature (with tamper and cross-statement replay detection).
+* `encode_canonical(..., strict_json=True)`: compact, round-trippable,
+  UTF-8-encodable canonical JSON with sorted keys and strict control-character
+  and lone-surrogate handling, used by Disclosure signing and verification.
+
 ## securesystemslib v1.3.1
 
 ### Fixed
