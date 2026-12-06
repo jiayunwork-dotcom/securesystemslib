@@ -1,8 +1,10 @@
 """Test cases for "signer.py"."""
 
 import copy
+import multiprocessing as mp
 import os
 import shutil
+import stat
 import tempfile
 import unittest
 from contextlib import suppress
@@ -11,6 +13,9 @@ from typing import Any, Optional
 
 from cryptography.hazmat.primitives.asymmetric.types import PrivateKeyTypes
 from cryptography.hazmat.primitives.serialization import (
+    Encoding,
+    NoEncryption,
+    PrivateFormat,
     load_pem_private_key,
     load_pem_public_key,
 )
@@ -33,8 +38,69 @@ from securesystemslib.signer import (
     generate_spx_key_pair,
 )
 from securesystemslib.signer._utils import compute_default_keyid
+from securesystemslib.storage import FilesystemBackend
 
 PEMS_DIR = Path(__file__).parent / "data" / "pems"
+
+# Passphrase of the encrypted PKCS#8 fixtures shipped in tests/data/pems.
+ENCRYPTED_FIXTURE_PASSPHRASE = "hunter2"
+
+
+def _fixture_private_key(keytype: str, encrypted: bool = True) -> PrivateKeyTypes:
+    fname = f"{keytype}_private{'_encrypted' if encrypted else ''}.pem"
+    password = ENCRYPTED_FIXTURE_PASSPHRASE.encode("utf-8") if encrypted else None
+    with open(PEMS_DIR / fname, "rb") as f:
+        return load_pem_private_key(f.read(), password)
+
+
+def _fixture_public_key(keytype: str, encrypted: bool = True) -> SSlibKey:
+    """Build the SSlibKey (with the default signing scheme) for a PEMS fixture."""
+    public_key = SSlibKey.from_crypto(
+        _fixture_private_key(keytype, encrypted).public_key()
+    )
+    if keytype == "rsa":
+        public_key.scheme = "rsassa-pss-sha256"
+    elif keytype == "ecdsa":
+        public_key.scheme = "ecdsa-sha2-nistp256"
+    return public_key
+
+
+def _private_key_der(private_key: PrivateKeyTypes) -> bytes:
+    return private_key.private_bytes(
+        encoding=Encoding.DER,
+        format=PrivateFormat.PKCS8,
+        encryption_algorithm=NoEncryption(),
+    )
+
+
+def _rewrap_concurrency_worker(  # noqa: PLR0913 - process boundary arguments
+    path: str,
+    key_dict: dict[str, Any],
+    old_passphrase: str,
+    new_passphrase: str,
+    barrier: "mp.Barrier",
+    result_queue: "mp.Queue",
+) -> None:
+    """Module-level worker so the concurrency test works with any start method."""
+    barrier.wait()
+    public_key = SSlibKey(
+        key_dict["keyid"],
+        key_dict["keytype"],
+        key_dict["scheme"],
+        key_dict["keyval"],
+    )
+    try:
+        CryptoSigner.rewrap_private_file(
+            path,
+            public_key,
+            old_passphrase=old_passphrase,
+            new_passphrase=new_passphrase,
+        )
+        result_queue.put("success")
+    except ValueError:
+        result_queue.put("value-error")
+    except Exception as exc:  # pragma: no cover - reported back to the test
+        result_queue.put(f"{type(exc).__name__}: {exc}")
 
 
 class TestKey(unittest.TestCase):
@@ -775,6 +841,467 @@ class TestCryptoSigner(unittest.TestCase):
         pubkey.verify_signature(sig, b"DATA")
         with self.assertRaises(UnverifiedSignatureError):
             pubkey.verify_signature(sig, b"NOT DATA")
+
+
+class TestEncryptedCryptoSigner(unittest.TestCase):
+    """Encrypted PKCS#8 PEM import via file2: and in-place passphrase rewrap."""
+
+    KEYTYPES = ["rsa", "ecdsa", "ed25519"]
+
+    def _copy_encrypted_fixture(self, tmpdir: str, keytype: str) -> Path:
+        path = Path(tmpdir) / f"{keytype}_private_encrypted.pem"
+        shutil.copy(PEMS_DIR / f"{keytype}_private_encrypted.pem", path)
+        return path
+
+    def test_from_encrypted_pem(self):
+        """Encrypted fixtures import with a one-shot passphrase callback."""
+        for keytype in self.KEYTYPES:
+            with self.subTest(keytype=keytype), tempfile.TemporaryDirectory() as tmpdir:
+                path = self._copy_encrypted_fixture(tmpdir, keytype)
+                public_key = _fixture_public_key(keytype)
+                calls: list[str] = []
+
+                def secrets_handler(secret_name: str) -> str:
+                    calls.append(secret_name)
+                    return ENCRYPTED_FIXTURE_PASSPHRASE
+
+                signer = Signer.from_priv_key_uri(
+                    f"file2:{path}", public_key, secrets_handler
+                )
+                self.assertIsInstance(signer, CryptoSigner)
+                self.assertEqual(calls, ["passphrase"])
+
+                signature = signer.sign(b"encrypted-data")
+                self.assertIsNone(
+                    public_key.verify_signature(signature, b"encrypted-data")
+                )
+                with self.assertRaises(ValueError):
+                    signer.private_bytes
+
+    def test_callback_is_called_exactly_once(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = self._copy_encrypted_fixture(tmpdir, "ed25519")
+            public_key = _fixture_public_key("ed25519")
+            call_count = 0
+
+            def secrets_handler(secret_name: str) -> str:
+                nonlocal call_count
+                call_count += 1
+                self.assertEqual(secret_name, "passphrase")
+                return ENCRYPTED_FIXTURE_PASSPHRASE
+
+            Signer.from_priv_key_uri(f"file2:{path}", public_key, secrets_handler)
+            self.assertEqual(call_count, 1)
+
+    def test_encrypted_requires_secrets_handler(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = self._copy_encrypted_fixture(tmpdir, "rsa")
+            public_key = _fixture_public_key("rsa")
+            with self.assertRaises(ValueError):
+                Signer.from_priv_key_uri(f"file2:{path}", public_key)
+
+            # A non-callable handler is treated like a missing one.
+            with self.assertRaises(ValueError):
+                Signer.from_priv_key_uri(
+                    f"file2:{path}",
+                    public_key,
+                    "not-a-callable",  # type: ignore[arg-type]
+                )
+
+    def test_invalid_handler_return_value(self):
+        bad_returns: list[Any] = ["", None, 0, 123, b"hunter2", ["hunter2"]]
+        for bad in bad_returns:
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as tmpdir:
+                path = self._copy_encrypted_fixture(tmpdir, "ed25519")
+                public_key = _fixture_public_key("ed25519")
+                with self.assertRaises(ValueError):
+                    Signer.from_priv_key_uri(
+                        f"file2:{path}", public_key, lambda _name, value=bad: value
+                    )
+
+    def test_wrong_passphrase_raises_value_error(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = self._copy_encrypted_fixture(tmpdir, "rsa")
+            public_key = _fixture_public_key("rsa")
+            with self.assertRaises(ValueError):
+                Signer.from_priv_key_uri(
+                    f"file2:{path}", public_key, lambda _name: "wrong-passphrase"
+                )
+
+    def test_callback_exception_propagates_unchanged(self):
+        class _CallbackBoomError(Exception):
+            pass
+
+        def secrets_handler(_secret_name: str) -> str:
+            raise _CallbackBoomError("handler failed")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = self._copy_encrypted_fixture(tmpdir, "ed25519")
+            public_key = _fixture_public_key("ed25519")
+            with self.assertRaises(_CallbackBoomError) as ctx:
+                Signer.from_priv_key_uri(f"file2:{path}", public_key, secrets_handler)
+            self.assertEqual(str(ctx.exception), "handler failed")
+
+    def test_public_key_mismatch_raises_value_error(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = self._copy_encrypted_fixture(tmpdir, "ed25519")
+
+            # Different key type / key material.
+            rsa_public_key = _fixture_public_key("rsa")
+            with self.assertRaises(ValueError):
+                Signer.from_priv_key_uri(
+                    f"file2:{path}",
+                    rsa_public_key,
+                    lambda _name: ENCRYPTED_FIXTURE_PASSPHRASE,
+                )
+
+            # Same key type but a different key pair.
+            other_public_key = CryptoSigner.generate_ed25519().public_key
+            with self.assertRaises(ValueError):
+                Signer.from_priv_key_uri(
+                    f"file2:{path}",
+                    other_public_key,
+                    lambda _name: ENCRYPTED_FIXTURE_PASSPHRASE,
+                )
+
+    def test_bytes_read_before_callback(self):
+        """A file replacement during the callback must not affect the import."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "replaced.pem"
+            shutil.copy(PEMS_DIR / "ed25519_private_encrypted.pem", path)
+            public_key = _fixture_public_key("ed25519")
+            replacement_bytes = (PEMS_DIR / "rsa_private_encrypted.pem").read_bytes()
+
+            def secrets_handler(_secret_name: str) -> str:
+                # Replace the file while the callback is running.
+                path.write_bytes(replacement_bytes)
+                return ENCRYPTED_FIXTURE_PASSPHRASE
+
+            signer = Signer.from_priv_key_uri(
+                f"file2:{path}", public_key, secrets_handler
+            )
+            signature = signer.sign(b"uses-pre-callback-bytes")
+            self.assertIsNone(
+                public_key.verify_signature(signature, b"uses-pre-callback-bytes")
+            )
+
+    def test_unencrypted_file_skips_callback(self):
+        calls: list[str] = []
+
+        def secrets_handler(secret_name: str) -> str:
+            calls.append(secret_name)
+            return ENCRYPTED_FIXTURE_PASSPHRASE
+
+        public_key = _fixture_public_key("ed25519", encrypted=False)
+        signer = Signer.from_priv_key_uri(
+            f"file2:{PEMS_DIR / 'ed25519_private.pem'}",
+            public_key,
+            secrets_handler,
+        )
+        self.assertEqual(calls, [])
+        self.assertTrue(signer.private_bytes.startswith(b"-----BEGIN PRIVATE KEY-----"))
+        signature = signer.sign(b"unencrypted")
+        self.assertIsNone(public_key.verify_signature(signature, b"unencrypted"))
+
+    def test_rewrap_success(self):
+        new_passphrase = "new passphrase \U0001f511"  # non-ASCII, UTF-8
+        for keytype in self.KEYTYPES:
+            with self.subTest(keytype=keytype), tempfile.TemporaryDirectory() as tmpdir:
+                path = self._copy_encrypted_fixture(tmpdir, keytype)
+                public_key = _fixture_public_key(keytype)
+                original_pem = path.read_bytes()
+                original_key = _fixture_private_key(keytype)
+
+                result = CryptoSigner.rewrap_private_file(
+                    str(path),
+                    public_key,
+                    old_passphrase=ENCRYPTED_FIXTURE_PASSPHRASE,
+                    new_passphrase=new_passphrase,
+                )
+                self.assertIsNone(result)
+
+                # Restricted permissions on the replaced file.
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+                new_pem = path.read_bytes()
+                self.assertNotEqual(new_pem, original_pem)
+                self.assertIn(b"-----BEGIN ENCRYPTED PRIVATE KEY-----", new_pem)
+                # No plaintext PKCS#8 PEM is ever written.
+                self.assertNotIn(b"-----BEGIN PRIVATE KEY-----", new_pem)
+
+                # Old passphrase no longer decrypts; new one does and yields the
+                # exact same private key material.
+                with self.assertRaises(ValueError):
+                    load_pem_private_key(
+                        new_pem, ENCRYPTED_FIXTURE_PASSPHRASE.encode("utf-8")
+                    )
+                new_key = load_pem_private_key(new_pem, new_passphrase.encode("utf-8"))
+                self.assertEqual(
+                    _private_key_der(new_key), _private_key_der(original_key)
+                )
+
+                # Re-opening with the new passphrase works and signs.
+                reopened = Signer.from_priv_key_uri(
+                    f"file2:{path}",
+                    public_key,
+                    lambda _name: new_passphrase,
+                )
+                signature = reopened.sign(b"after-rewrap")
+                self.assertIsNone(
+                    public_key.verify_signature(signature, b"after-rewrap")
+                )
+
+                # Re-opening with the stale passphrase fails.
+                with self.assertRaises(ValueError):
+                    Signer.from_priv_key_uri(
+                        f"file2:{path}",
+                        public_key,
+                        lambda _name: ENCRYPTED_FIXTURE_PASSPHRASE,
+                    )
+
+    def test_imported_signer_survives_rewrap(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = self._copy_encrypted_fixture(tmpdir, "ed25519")
+            public_key = _fixture_public_key("ed25519")
+            signer = Signer.from_priv_key_uri(
+                f"file2:{path}",
+                public_key,
+                lambda _name: ENCRYPTED_FIXTURE_PASSPHRASE,
+            )
+            sig_before = signer.sign(b"before-rotation")
+
+            CryptoSigner.rewrap_private_file(
+                str(path),
+                public_key,
+                old_passphrase=ENCRYPTED_FIXTURE_PASSPHRASE,
+                new_passphrase="rotated-passphrase",
+            )
+
+            # The already-imported signer holds the key in memory and keeps signing.
+            sig_after = signer.sign(b"after-rotation")
+            self.assertIsNone(
+                public_key.verify_signature(sig_before, b"before-rotation")
+            )
+            self.assertIsNone(public_key.verify_signature(sig_after, b"after-rotation"))
+
+    def test_rewrap_invalid_passphrase_arguments(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = self._copy_encrypted_fixture(tmpdir, "rsa")
+            public_key = _fixture_public_key("rsa")
+
+            invalid_kwargs = [
+                {"old_passphrase": "", "new_passphrase": "new"},
+                {"old_passphrase": "old", "new_passphrase": ""},
+                {"old_passphrase": "same", "new_passphrase": "same"},
+                {
+                    "old_passphrase": ENCRYPTED_FIXTURE_PASSPHRASE,
+                    "new_passphrase": ENCRYPTED_FIXTURE_PASSPHRASE,
+                },
+                {"old_passphrase": 123, "new_passphrase": "new"},
+                {"old_passphrase": "old", "new_passphrase": 456},
+                {"old_passphrase": None, "new_passphrase": "new"},
+            ]
+            for kwargs in invalid_kwargs:
+                with self.subTest(kwargs=kwargs):
+                    with self.assertRaises(ValueError):
+                        CryptoSigner.rewrap_private_file(
+                            str(path), public_key, **kwargs
+                        )
+
+            # Path must be absolute.
+            with self.assertRaises(ValueError):
+                CryptoSigner.rewrap_private_file(
+                    "relative-key.pem",
+                    public_key,
+                    old_passphrase=ENCRYPTED_FIXTURE_PASSPHRASE,
+                    new_passphrase="new",
+                )
+
+            # Path must be an existing regular file (a directory is rejected).
+            with self.assertRaises(ValueError):
+                CryptoSigner.rewrap_private_file(
+                    tmpdir,
+                    public_key,
+                    old_passphrase=ENCRYPTED_FIXTURE_PASSPHRASE,
+                    new_passphrase="new",
+                )
+
+            # A missing path surfaces an OSError (FileNotFoundError).
+            with self.assertRaises(OSError):
+                CryptoSigner.rewrap_private_file(
+                    os.path.join(tmpdir, "does-not-exist.pem"),
+                    public_key,
+                    old_passphrase=ENCRYPTED_FIXTURE_PASSPHRASE,
+                    new_passphrase="new",
+                )
+
+            # Non-SSlibKey public key.
+            with self.assertRaises(ValueError):
+                CryptoSigner.rewrap_private_file(
+                    str(path),
+                    object(),  # type: ignore[arg-type]
+                    old_passphrase=ENCRYPTED_FIXTURE_PASSPHRASE,
+                    new_passphrase="new",
+                )
+
+    def test_rewrap_unencrypted_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "unencrypted.pem"
+            shutil.copy(PEMS_DIR / "rsa_private.pem", path)
+            original = path.read_bytes()
+            public_key = _fixture_public_key("rsa", encrypted=False)
+
+            with self.assertRaises(ValueError):
+                CryptoSigner.rewrap_private_file(
+                    str(path),
+                    public_key,
+                    old_passphrase="any",
+                    new_passphrase="new-passphrase",
+                )
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_rewrap_wrong_old_passphrase_does_not_modify_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = self._copy_encrypted_fixture(tmpdir, "rsa")
+            original = path.read_bytes()
+            public_key = _fixture_public_key("rsa")
+
+            with self.assertRaises(ValueError):
+                CryptoSigner.rewrap_private_file(
+                    str(path),
+                    public_key,
+                    old_passphrase="incorrect",
+                    new_passphrase="new-passphrase",
+                )
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual([p.name for p in Path(tmpdir).glob("*.tmp")], [])
+
+    def test_rewrap_public_key_mismatch_does_not_modify_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = self._copy_encrypted_fixture(tmpdir, "ed25519")
+            original = path.read_bytes()
+            mismatched_key = CryptoSigner.generate_rsa().public_key
+
+            with self.assertRaises(ValueError):
+                CryptoSigner.rewrap_private_file(
+                    str(path),
+                    mismatched_key,
+                    old_passphrase=ENCRYPTED_FIXTURE_PASSPHRASE,
+                    new_passphrase="new-passphrase",
+                )
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_rewrap_io_error_surfaces_oserror_and_keeps_file(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = self._copy_encrypted_fixture(tmpdir, "ed25519")
+            original = path.read_bytes()
+            public_key = _fixture_public_key("ed25519")
+            backend = FilesystemBackend()
+            original_put = FilesystemBackend.put
+
+            def failing_put(
+                self: FilesystemBackend,
+                fileobj: Any,
+                filepath: str,
+                restrict: Optional[bool] = False,
+            ) -> None:
+                raise OSError("simulated write failure")
+
+            FilesystemBackend.put = failing_put  # type: ignore[method-assign]
+            try:
+                with self.assertRaises(OSError):
+                    CryptoSigner.rewrap_private_file(
+                        str(path),
+                        public_key,
+                        old_passphrase=ENCRYPTED_FIXTURE_PASSPHRASE,
+                        new_passphrase="new-passphrase",
+                    )
+            finally:
+                FilesystemBackend.put = original_put  # type: ignore[method-assign]
+
+            self.assertEqual(path.read_bytes(), original)
+            # The backend instance is the singleton used by rewrap.
+            self.assertIsInstance(backend, FilesystemBackend)
+
+    def test_rewrap_concurrent_processes(self):
+        """N processes rotate the same file with the same old passphrase.
+
+        At most one rotation succeeds; every loser raises ValueError and the
+        final file is encrypted with exactly one of the new passphrases.
+        """
+        for keytype in ["ed25519", "rsa"]:
+            with self.subTest(keytype=keytype), tempfile.TemporaryDirectory() as tmpdir:
+                path = self._copy_encrypted_fixture(tmpdir, keytype)
+                public_key = _fixture_public_key(keytype)
+                key_dict = {
+                    "keyid": public_key.keyid,
+                    "keytype": public_key.keytype,
+                    "scheme": public_key.scheme,
+                    "keyval": public_key.keyval,
+                }
+                n_processes = 6
+                context = mp.get_context()
+                barrier = context.Barrier(n_processes)
+                result_queue = context.Queue()
+                processes = [
+                    context.Process(
+                        target=_rewrap_concurrency_worker,
+                        args=(
+                            str(path),
+                            key_dict,
+                            ENCRYPTED_FIXTURE_PASSPHRASE,
+                            f"new-passphrase-{i}",
+                            barrier,
+                            result_queue,
+                        ),
+                    )
+                    for i in range(n_processes)
+                ]
+                for process in processes:
+                    process.start()
+                for process in processes:
+                    process.join(timeout=120)
+                    self.assertEqual(process.exitcode, 0)
+
+                results = [result_queue.get(timeout=10) for _ in range(n_processes)]
+                self.assertEqual(results.count("success"), 1, results)
+                self.assertEqual(results.count("value-error"), n_processes - 1, results)
+                self.assertTrue(
+                    all(result in ("success", "value-error") for result in results),
+                    results,
+                )
+
+                final_pem = path.read_bytes()
+                self.assertIn(b"-----BEGIN ENCRYPTED PRIVATE KEY-----", final_pem)
+                working_new_passwords = [
+                    i
+                    for i in range(n_processes)
+                    if self._can_decrypt(final_pem, f"new-passphrase-{i}")
+                ]
+                self.assertEqual(len(working_new_passwords), 1)
+                with self.assertRaises(ValueError):
+                    load_pem_private_key(
+                        final_pem, ENCRYPTED_FIXTURE_PASSPHRASE.encode("utf-8")
+                    )
+
+                # No temporary files or other artifacts left by the write path.
+                self.assertEqual(
+                    [
+                        p.name
+                        for p in Path(tmpdir).iterdir()
+                        if p.name.startswith(f"{keytype}_private_encrypted.pem.")
+                        and p.name.endswith(".tmp")
+                    ],
+                    [],
+                )
+
+    @staticmethod
+    def _can_decrypt(pem: bytes, passphrase: str) -> bool:
+        try:
+            load_pem_private_key(pem, passphrase.encode("utf-8"))
+            return True
+        except ValueError:
+            return False
 
 
 # Run the unit tests.

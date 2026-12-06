@@ -22,6 +22,7 @@ import logging
 import os
 import shutil
 import stat
+import tempfile
 from abc import ABCMeta, abstractmethod
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -212,39 +213,76 @@ class FilesystemBackend(StorageBackendInterface):
         if not fileobj.closed:
             fileobj.seek(0)
 
-        # If a file with the same name already exists, the new permissions
-        # may not be applied.
+        # Write to a temporary file in the same directory and atomically rename
+        # it into place. The rename(2) is atomic on a local filesystem, so
+        # concurrent readers (e.g. via get()) always observe either the complete
+        # old version or the complete new version: never a missing or partially
+        # written file. If anything fails before the rename, the destination
+        # file is left exactly as it was and the temporary file is removed.
+        directory = os.path.dirname(os.path.abspath(filepath))
+        basename = os.path.basename(filepath)
+        fd: int | None = None
+        temporary_path: str | None = None
         try:
-            os.remove(filepath)
-        except OSError:
-            pass
+            fd, temporary_path = tempfile.mkstemp(
+                prefix=f".{basename}.", suffix=".tmp", dir=directory
+            )
 
-        try:
             if restrict:
                 # On UNIX-based systems restricted files are created with read and
                 # write permissions for the user only (octal value 0o600).
-                fd = os.open(
-                    filepath,
-                    os.O_WRONLY | os.O_CREAT,
-                    stat.S_IRUSR | stat.S_IWUSR,
-                )
+                # mkstemp already creates the temporary file with mode 0o600;
+                # set it explicitly so the final (renamed) file is restricted
+                # even if the mode was changed elsewhere.
+                os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
             else:
-                # Non-restricted files use the default 'mode' argument of os.open()
-                # granting read, write, and execute for all users (octal mode 0o777).
-                # NOTE: mode may be modified by the user's file mode creation mask
-                # (umask) or on Windows limited to the smaller set of OS supported
-                # permisssions.
-                fd = os.open(filepath, os.O_WRONLY | os.O_CREAT)
+                # Match the mode previously used by os.open(..., O_CREAT) with
+                # its default mode 0o777, as modified by the process umask.
+                current_umask = os.umask(0)
+                os.umask(current_umask)
+                os.fchmod(fd, 0o777 & ~current_umask)
 
             with os.fdopen(fd, "wb") as destination_file:
+                # os.fdopen() takes ownership of the descriptor and closes it
+                # when the with-block exits; drop our reference so the finally
+                # block does not close it a second time.
+                fd = None
                 shutil.copyfileobj(fileobj, destination_file)
                 # Force the destination file to be written to disk
                 # from Python's internal and the operating system's buffers.
                 # os.fsync() should follow flush().
                 destination_file.flush()
                 os.fsync(destination_file.fileno())
+
+            # Atomically replace the destination. The temporary file is in the
+            # same directory, hence on the same filesystem.
+            os.replace(temporary_path, filepath)
+            temporary_path = None
+
+            # Persist the directory entry change as well. Directory fsync is not
+            # supported by every filesystem; a failure here does not affect the
+            # atomicity or content of the replace.
+            try:
+                directory_fd = os.open(directory, os.O_RDONLY)
+            except OSError:
+                pass
+            else:
+                try:
+                    os.fsync(directory_fd)
+                except OSError:
+                    pass
+                finally:
+                    os.close(directory_fd)
         except OSError:
             raise exceptions.StorageError(f"Can't write file {filepath}")
+        finally:
+            if fd is not None:
+                os.close(fd)
+            if temporary_path is not None:
+                try:
+                    os.remove(temporary_path)
+                except OSError:
+                    pass
 
     def remove(self, filepath: str) -> None:
         try:
